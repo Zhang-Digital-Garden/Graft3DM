@@ -1,0 +1,146 @@
+name: Sync Release to Tencent Cloud COS
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to sync (leave empty for latest, e.g. v1.1.8)"
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+
+env:
+  COS_BUCKET: zhang-digital-garden-1417014064
+  COS_REGION: ap-guangzhou
+
+jobs:
+  sync-cos:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Determine target Release tag
+        id: meta
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if [ "${{ github.event_name }}" = "release" ]; then
+            TAG="${{ github.event.release.tag_name }}"
+          elif [ -n "${{ github.event.inputs.tag }}" ]; then
+            TAG="${{ github.event.inputs.tag }}"
+          else
+            TAG="$(gh release view --repo "${{ github.repository }}" --json tagName --jq .tagName)"
+          fi
+          if [ -z "$TAG" ]; then
+            echo "ERROR: Could not determine release tag." >&2
+            exit 1
+          fi
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "Target Release tag: $TAG"
+
+      - name: Download Release zip assets via gh CLI
+        id: dl
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p ./dist
+          gh release download "${{ steps.meta.outputs.tag }}" \
+            --repo "${{ github.repository }}" \
+            --pattern "*.zip" \
+            --dir ./dist \
+            --clobber
+          ls -lh ./dist
+
+          MAIN_ZIP=""
+          for f in ./dist/Graft3DM-*-enc.zip; do
+            if [ -f "$f" ]; then
+              MAIN_ZIP="$f"
+              break
+            fi
+          done
+          if [ -z "$MAIN_ZIP" ]; then
+            for f in ./dist/*.zip; do
+              if [ -f "$f" ]; then
+                MAIN_ZIP="$f"
+                break
+              fi
+            done
+          fi
+          if [ -z "$MAIN_ZIP" ]; then
+            echo "ERROR: No .zip assets found in release ${{ steps.meta.outputs.tag }}" >&2
+            exit 1
+          fi
+
+          MAIN_NAME="$(basename "$MAIN_ZIP")"
+          MAIN_SIZE="$(stat -c%s "$MAIN_ZIP")"
+          MAIN_SHA256="$(sha256sum "$MAIN_ZIP" | awk '{print $1}')"
+          echo "main_zip=$MAIN_ZIP" >> "$GITHUB_OUTPUT"
+          echo "main_name=$MAIN_NAME" >> "$GITHUB_OUTPUT"
+          echo "main_size=$MAIN_SIZE" >> "$GITHUB_OUTPUT"
+          echo "main_sha256=$MAIN_SHA256" >> "$GITHUB_OUTPUT"
+          echo "Selected main asset: $MAIN_NAME ($MAIN_SIZE bytes, sha256=$MAIN_SHA256)"
+
+      - name: Install and configure Tencent Cloud coscmd
+        env:
+          TENCENT_SECRET_ID: ${{ secrets.TENCENT_SECRET_ID }}
+          TENCENT_SECRET_KEY: ${{ secrets.TENCENT_SECRET_KEY }}
+        run: |
+          if [ -z "$TENCENT_SECRET_ID" ] || [ -z "$TENCENT_SECRET_KEY" ]; then
+            echo "ERROR: Missing TENCENT_SECRET_ID or TENCENT_SECRET_KEY in GitHub Secrets." >&2
+            exit 1
+          fi
+          python3 -m pip install --upgrade --no-cache-dir coscmd
+          coscmd config \
+            -a "$TENCENT_SECRET_ID" \
+            -s "$TENCENT_SECRET_KEY" \
+            -b "$COS_BUCKET" \
+            -r "$COS_REGION"
+
+      - name: Upload assets to COS releases/ and latest/
+        run: |
+          for f in ./dist/*.zip; do
+            [ -f "$f" ] || continue
+            fname="$(basename "$f")"
+            echo "Uploading releases/$fname ..."
+            coscmd upload "$f" "releases/$fname"
+          done
+
+          MAIN_ZIP="${{ steps.dl.outputs.main_zip }}"
+          MAIN_NAME="${{ steps.dl.outputs.main_name }}"
+          TAG="${{ steps.meta.outputs.tag }}"
+          VER="${TAG#v}"
+          UPDATED_AT="$(date -u +"%Y-%m-%dT%H:%M:%SZ")"
+          BASE_URL="https://${COS_BUCKET}.cos.${COS_REGION}.myqcloud.com"
+
+          echo "Uploading latest/Graft3DM-latest-enc.zip ..."
+          coscmd upload "$MAIN_ZIP" "latest/Graft3DM-latest-enc.zip" -H '{"Cache-Control":"no-cache"}'
+
+          cat > ./version.json <<EOF
+          {
+            "version": "${VER}",
+            "tag": "${TAG}",
+            "filename": "${MAIN_NAME}",
+            "size": ${{ steps.dl.outputs.main_size }},
+            "sha256": "${{ steps.dl.outputs.main_sha256 }}",
+            "cos_url": "${BASE_URL}/releases/${MAIN_NAME}",
+            "latest_url": "${BASE_URL}/latest/Graft3DM-latest-enc.zip",
+            "github_url": "https://github.com/${{ github.repository }}/releases/download/${TAG}/${MAIN_NAME}",
+            "updated_at": "${UPDATED_AT}"
+          }
+          EOF
+          cat ./version.json
+          echo "Uploading latest/version.json ..."
+          coscmd upload ./version.json "latest/version.json" -H '{"Cache-Control":"no-cache","Content-Type":"application/json; charset=utf-8"}'
+
+      - name: Verify public COS HTTPS direct URLs
+        run: |
+          BASE_URL="https://${COS_BUCKET}.cos.${COS_REGION}.myqcloud.com"
+          MAIN_NAME="${{ steps.dl.outputs.main_name }}"
+          echo "Checking ${BASE_URL}/releases/${MAIN_NAME} ..."
+          curl -fsSI "${BASE_URL}/releases/${MAIN_NAME}" | head -n 10
+          echo "Checking ${BASE_URL}/latest/Graft3DM-latest-enc.zip ..."
+          curl -fsSI "${BASE_URL}/latest/Graft3DM-latest-enc.zip" | head -n 10
+          echo "Checking ${BASE_URL}/latest/version.json ..."
+          curl -fsS "${BASE_URL}/latest/version.json"
