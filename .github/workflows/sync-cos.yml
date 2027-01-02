@@ -49,6 +49,7 @@ jobs:
           gh release download "${{ steps.meta.outputs.tag }}" \
             --repo "${{ github.repository }}" \
             --pattern "*.zip" \
+            --pattern "*.zip.sig" \
             --dir ./dist \
             --clobber
           ls -lh ./dist
@@ -100,7 +101,7 @@ jobs:
 
       - name: Upload assets to COS releases/ and latest/
         run: |
-          for f in ./dist/*.zip; do
+          for f in ./dist/*.zip ./dist/*.zip.sig; do
             [ -f "$f" ] || continue
             fname="$(basename "$f")"
             echo "Uploading releases/$fname ..."
@@ -116,6 +117,10 @@ jobs:
 
           echo "Uploading latest/Graft3DM-latest-enc.zip ..."
           coscmd upload "$MAIN_ZIP" "latest/Graft3DM-latest-enc.zip" -H '{"Cache-Control":"no-cache"}'
+          if [ -f "${MAIN_ZIP}.sig" ]; then
+            echo "Uploading latest/Graft3DM-latest-enc.zip.sig ..."
+            coscmd upload "${MAIN_ZIP}.sig" "latest/Graft3DM-latest-enc.zip.sig" -H '{"Cache-Control":"no-cache"}'
+          fi
 
           cat > ./version.json <<EOF
           {
