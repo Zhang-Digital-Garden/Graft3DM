@@ -103,10 +103,39 @@ jobs:
 
       - name: Upload assets to COS releases/ and latest/
         run: |
+          BASE_URL="https://${COS_BUCKET}.cos.${COS_REGION}.myqcloud.com"
+          SRC_HOST="${COS_BUCKET}.cos.${COS_REGION}.myqcloud.com"
+
+          remote_matches_local() {
+            local src="$1"
+            local dst="$2"
+            local local_sz local_md5 hdrs remote_sz remote_etag
+            local_sz="$(stat -c%s "$src")"
+            local_md5="$(md5sum "$src" | awk '{print $1}')"
+            hdrs="$(curl -fsSI --max-time 15 "${BASE_URL}/${dst}" 2>/dev/null | tr -d '\r')" || return 1
+            remote_sz="$(printf '%s\n' "$hdrs" | awk -F': ' 'tolower($1)=="content-length"{print $2; exit}')"
+            remote_etag="$(printf '%s\n' "$hdrs" | awk -F': ' 'tolower($1)=="etag"{gsub(/"/,"",$2); print tolower($2); exit}')"
+            if [ "$remote_sz" = "$local_sz" ] && [ "$remote_etag" = "$local_md5" ]; then
+              return 0
+            fi
+            # 若远程为分片上传（ETag 含 '-'），进一步校验 SHA-256
+            if [ "$remote_sz" = "$local_sz" ] && [[ "$remote_etag" == *-* ]]; then
+              local local_sha remote_sha
+              local_sha="$(sha256sum "$src" | awk '{print $1}')"
+              remote_sha="$(curl -fsSL --max-time 45 "${BASE_URL}/${dst}" 2>/dev/null | sha256sum | awk '{print $1}')" || return 1
+              [ "$remote_sha" = "$local_sha" ] && return 0
+            fi
+            return 1
+          }
+
           upload_retry() {
             local src="$1"
             local dst="$2"
             local extra_hdr="${3:-}"
+            if [ -z "$extra_hdr" ] && remote_matches_local "$src" "$dst"; then
+              echo "Skipping ${dst} (remote COS object already matches exact MD5/SHA-256)."
+              return 0
+            fi
             local attempt
             for attempt in 1 2 3; do
               echo "Uploading ${dst} (attempt ${attempt}/3) ..."
@@ -132,8 +161,6 @@ jobs:
           TAG="${{ steps.meta.outputs.tag }}"
           VER="${TAG#v}"
           UPDATED_AT="$(date -u +"%Y-%m-%dT%H:%M:%SZ")"
-          BASE_URL="https://${COS_BUCKET}.cos.${COS_REGION}.myqcloud.com"
-          SRC_HOST="${COS_BUCKET}.cos.${COS_REGION}.myqcloud.com"
 
           echo "Server-side copying releases/${MAIN_NAME} -> latest/Graft3DM-latest-enc.zip ..."
           coscmd copy "${SRC_HOST}/releases/${MAIN_NAME}" "latest/Graft3DM-latest-enc.zip" \
