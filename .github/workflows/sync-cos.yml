@@ -97,15 +97,34 @@ jobs:
             -a "$TENCENT_SECRET_ID" \
             -s "$TENCENT_SECRET_KEY" \
             -b "$COS_BUCKET" \
-            -r "$COS_REGION"
+            -r "$COS_REGION" \
+            -p 1 \
+            -m 5
 
       - name: Upload assets to COS releases/ and latest/
         run: |
+          upload_retry() {
+            local src="$1"
+            local dst="$2"
+            local extra_hdr="${3:-}"
+            local attempt
+            for attempt in 1 2 3; do
+              echo "Uploading ${dst} (attempt ${attempt}/3) ..."
+              if [ -n "$extra_hdr" ]; then
+                if coscmd upload "$src" "$dst" -H "$extra_hdr"; then return 0; fi
+              else
+                if coscmd upload "$src" "$dst"; then return 0; fi
+              fi
+              echo "Upload ${dst} failed on attempt ${attempt}, retrying in 3s ..." >&2
+              sleep 3
+            done
+            return 1
+          }
+
           for f in ./dist/*.zip ./dist/*.zip.sig; do
             [ -f "$f" ] || continue
             fname="$(basename "$f")"
-            echo "Uploading releases/$fname ..."
-            coscmd upload "$f" "releases/$fname"
+            upload_retry "$f" "releases/$fname"
           done
 
           MAIN_ZIP="${{ steps.dl.outputs.main_zip }}"
@@ -114,12 +133,15 @@ jobs:
           VER="${TAG#v}"
           UPDATED_AT="$(date -u +"%Y-%m-%dT%H:%M:%SZ")"
           BASE_URL="https://${COS_BUCKET}.cos.${COS_REGION}.myqcloud.com"
+          SRC_HOST="${COS_BUCKET}.cos.${COS_REGION}.myqcloud.com"
 
-          echo "Uploading latest/Graft3DM-latest-enc.zip ..."
-          coscmd upload "$MAIN_ZIP" "latest/Graft3DM-latest-enc.zip" -H '{"Cache-Control":"no-cache"}'
+          echo "Server-side copying releases/${MAIN_NAME} -> latest/Graft3DM-latest-enc.zip ..."
+          coscmd copy "${SRC_HOST}/releases/${MAIN_NAME}" "latest/Graft3DM-latest-enc.zip" \
+            --directive Replaced -H '{"Cache-Control":"no-cache"}'
           if [ -f "${MAIN_ZIP}.sig" ]; then
-            echo "Uploading latest/Graft3DM-latest-enc.zip.sig ..."
-            coscmd upload "${MAIN_ZIP}.sig" "latest/Graft3DM-latest-enc.zip.sig" -H '{"Cache-Control":"no-cache"}'
+            echo "Server-side copying releases/${MAIN_NAME}.sig -> latest/Graft3DM-latest-enc.zip.sig ..."
+            coscmd copy "${SRC_HOST}/releases/${MAIN_NAME}.sig" "latest/Graft3DM-latest-enc.zip.sig" \
+              --directive Replaced -H '{"Cache-Control":"no-cache"}'
           fi
 
           cat > ./version.json <<EOF
@@ -136,8 +158,7 @@ jobs:
           }
           EOF
           cat ./version.json
-          echo "Uploading latest/version.json ..."
-          coscmd upload ./version.json "latest/version.json" -H '{"Cache-Control":"no-cache","Content-Type":"application/json; charset=utf-8"}'
+          upload_retry ./version.json "latest/version.json" '{"Cache-Control":"no-cache","Content-Type":"application/json; charset=utf-8"}'
 
       - name: Verify public COS HTTPS direct URLs
         run: |
